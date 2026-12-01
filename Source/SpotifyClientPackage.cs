@@ -65,6 +65,11 @@ static class SpotifyClientPackage
         PrepareOfficial(destination, progress, null, null);
     }
 
+    public static void PrepareRepair(string destination, Action<string> progress)
+    {
+        PrepareOfficial(destination, progress, null, null);
+    }
+
     static string PrepareOfficial(string destination, Action<string> progress, Version current, string previousTag)
     {
         var work = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -91,6 +96,7 @@ static class SpotifyClientPackage
         var state = Path.Combine(root, "State", "client-version.txt");
         var checkedFile = Path.Combine(root, "client-update-check.txt");
         var tagFile = Path.Combine(root, "client-update-etag.txt");
+        var attemptFile = Path.Combine(root, "client-update-attempt.txt");
         try
         {
             using (var gate = new FileStream(Path.Combine(root, "client-update.lock"), FileMode.OpenOrCreate,
@@ -98,12 +104,14 @@ static class SpotifyClientPackage
             {
                 Version current;
                 if (!File.Exists(state) || !Version.TryParse(File.ReadAllText(state), out current) ||
-                    DateTime.UtcNow - File.GetLastWriteTimeUtc(checkedFile) < TimeSpan.FromDays(7))
+                    DateTime.UtcNow - File.GetLastWriteTimeUtc(checkedFile) < TimeSpan.FromDays(7) ||
+                    DateTime.UtcNow - File.GetLastWriteTimeUtc(attemptFile) < TimeSpan.FromHours(1))
                     return;
-                File.WriteAllText(checkedFile, "");
+                File.WriteAllText(attemptFile, "");
                 var tag = PrepareOfficial(Path.Combine(root, FileName), null, current,
                     File.Exists(tagFile) ? File.ReadAllText(tagFile) : null);
                 File.WriteAllText(tagFile, tag);
+                File.WriteAllText(checkedFile, "");
             }
         }
         catch (IOException ex) { Trace.WriteLine(ex.Message); }
@@ -187,14 +195,15 @@ static class SpotifyClientPackage
         finally { if (File.Exists(staging)) File.Delete(staging); }
     }
 
-    public static string Install(string package, string client)
+    public static string Install(string package, string client, bool repair)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(client));
         var staging = client + "." + Guid.NewGuid().ToString("N");
         Directory.CreateDirectory(staging);
         try
         {
-            using (var zip = ZipFile.OpenRead(package))
+            using (var archive = new FileStream(package, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
+            using (var zip = new ZipArchive(archive, ZipArchiveMode.Read))
             {
                 var manifest = zip.GetEntry(Manifest);
                 if (manifest == null || manifest.Length > 128 * 1024 || zip.Entries.Count > 601)
@@ -238,8 +247,14 @@ static class SpotifyClientPackage
             }
             if (!Complete(staging)) throw new IOException("The Spotify client package is incomplete.");
             SpotifyRuntime.VerifyPublisher(Path.Combine(staging, "Spotify.exe"));
-            if (Complete(client) && ClientVersion(staging) <= ClientVersion(client))
-                return null;
+            if (Complete(client))
+            {
+                var comparison = ClientVersion(staging).CompareTo(ClientVersion(client));
+                if (repair && comparison < 0)
+                    throw new IOException("The cached installer is older than Second Spotify.");
+                if (comparison < 0 || (comparison == 0 && !repair))
+                    return null;
+            }
             var previous = Directory.Exists(client) ? client + ".previous-" + Guid.NewGuid().ToString("N") : null;
             if (previous != null) Directory.Move(client, previous);
             try { Directory.Move(staging, client); }
@@ -251,6 +266,20 @@ static class SpotifyClientPackage
             return previous;
         }
         finally { if (Directory.Exists(staging)) Directory.Delete(staging, true); }
+    }
+
+    public static void RestoreInterruptedInstall(string client)
+    {
+        if (Directory.Exists(client)) return;
+        foreach (var previous in Directory.EnumerateDirectories(Path.GetDirectoryName(client), "Client.previous-*")
+            .Where(path => (File.GetAttributes(path) & FileAttributes.ReparsePoint) == 0 && Complete(path))
+            .OrderByDescending(Directory.GetLastWriteTimeUtc))
+        {
+            try { SpotifyRuntime.VerifyPublisher(Path.Combine(previous, "Spotify.exe")); }
+            catch (IOException) { continue; }
+            Directory.Move(previous, client);
+            return;
+        }
     }
 
     public static bool Allowed(string name)

@@ -70,6 +70,11 @@ public partial class App
             Choice("Automatically check for updates", "Check for stable GitHub releases.",
                 prefs.AutoUpdates, v => prefs.AutoUpdates = v),
             ActionButton("Open Updates", () => ShowPage("Updates"))));
+        Button repair = null;
+        repair = ActionButton("Repair Second Spotify", () => RunProfile(true, true, repairButton: repair));
+        repair.IsEnabled = ManagedSecond.Configured;
+        body.Children.Add(SettingsCard("Second Spotify",
+            Text("Repairs the player files and reopens Spotify with your current sign-in and settings."), repair));
         body.Children.Add(SettingsCard("Maintenance", ToolActions(
             ActionButton("Repair shortcuts", () => { DesktopShortcut.Repair(); toast.Show("Start menu and desktop shortcuts updated."); }),
             ActionButton("Reset app preferences", ResetPreferences),
@@ -132,6 +137,8 @@ public partial class App
                 ? FileVersionInfo.GetVersionInfo(Engine.Spotify).ProductVersion : null,
             StoreDetected = Engine.StoreAvailable,
             MainProcesses = state[0].Length, SecondProcesses = state[1].Length,
+            SecondClientVersion = ManagedSecond.ReadDiagnostic("client-version.txt"),
+            SecondLastError = ManagedSecond.ReadDiagnostic("last-setup-error.txt"),
             CustomStorage = Engine.SecondProfile != Engine.DefaultProfile };
         Engine.WriteDataText("diagnostics.json", new JavaScriptSerializer().Serialize(report));
         toast.Show("Saved diagnostics.json in the Data folder.");

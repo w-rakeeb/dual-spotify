@@ -16,7 +16,7 @@ using DualSpotify.UI;
 using DualSpotifyNative;
 
 [assembly: AssemblyTitle("Dual Spotify")]
-[assembly: AssemblyVersion("0.4.5.0")]
+[assembly: AssemblyVersion("0.4.6.0")]
 
 public partial class App : Application
 {
@@ -220,7 +220,7 @@ public partial class App : Application
     }
     void QuitSecond() { RunProfile(true, false); }
 
-    async void RunProfile(bool second, bool opening, bool minimized = false)
+    async void RunProfile(bool second, bool opening, bool minimized = false, Button repairButton = null)
     {
         if (busy || exiting)
             return;
@@ -228,22 +228,30 @@ public partial class App : Application
         var card = second ? secondCard : mainCard;
         if (card != null)
             card.Loading(opening);
+        if (repairButton != null)
+            repairButton.IsEnabled = false;
         var progress = new Progress<string>(stage =>
         {
             if (busy && card != null && card.Busy)
                 card.Open.Content = stage;
+            if (busy && repairButton != null)
+                repairButton.Content = stage;
         });
         try
         {
             await Task.Run(() =>
             {
-                if (opening && second)
+                if (repairButton != null)
+                    Engine.RepairSecond(((IProgress<string>)progress).Report);
+                else if (opening && second)
                     Engine.OpenSecond(minimized, ((IProgress<string>)progress).Report);
                 else if (opening)
                     Engine.Open(second, minimized);
                 else
                     Engine.Quit(second);
             });
+            if (repairButton != null && !exiting)
+                toast.Show("Second Spotify repaired and opened.");
         }
         catch (Exception ex)
         {
@@ -258,6 +266,11 @@ public partial class App : Application
             busy = false;
             if (card != null)
                 card.EndLoading();
+            if (repairButton != null)
+            {
+                repairButton.Content = "Repair Second Spotify";
+                repairButton.IsEnabled = true;
+            }
         }
         if (exitAfterAction)
         {

@@ -39,10 +39,27 @@ try {
     }
     if ('Spotify.exe' -notin $names -or 'client-manifest.json' -notin $names) {throw 'Client package is incomplete.'}
 } finally { $archive.Dispose() }
-$runtime.GetMethod('Install').Invoke($null,[object[]]@([string]$package,[string]$client))
+$install = $runtime.GetMethod('Install')
+$install.Invoke($null,[object[]]@([string]$package,[string]$client,$false))
 if (!$runtime.GetMethod('Complete').Invoke($null,[object[]]@([string]$client))) {throw 'The prepared client did not install.'}
 if ((Get-FileHash -LiteralPath (Join-Path $client 'Spotify.exe')).Hash -ne (Get-FileHash -LiteralPath $SpotifyPath).Hash) {throw 'Client executable does not match signed source.'}
 if (!@(Get-ChildItem -LiteralPath $work -Directory -Filter 'Client.previous-*' | Where-Object {Test-Path -LiteralPath (Join-Path $_.FullName 'previous-sentinel.txt')}).Count) {throw 'Repair discarded the original folder.'}
+# Keep the executable version and required filenames intact while breaking a runtime file.
+$dll = Join-Path $client 'Spotify.dll'
+$expected = (Get-FileHash -LiteralPath $dll).Hash
+[IO.File]::WriteAllText($dll,'damaged file')
+if (!$runtime.GetMethod('Complete').Invoke($null,[object[]]@([string]$client))) {throw 'The fixture must still look complete.'}
+$saved = $install.Invoke($null,[object[]]@([string]$package,[string]$client,$false))
+if ($saved -or (Get-FileHash -LiteralPath $dll).Hash -eq $expected) {throw 'An ordinary same-version update unexpectedly rewrote the client.'}
+$saved = $install.Invoke($null,[object[]]@([string]$package,[string]$client,$true))
+if (!$saved -or (Get-FileHash -LiteralPath $dll).Hash -ne $expected) {throw 'Repair did not replace damaged files at the same version.'}
+$interrupted = "$client.previous-$([guid]::NewGuid().ToString('N'))"
+[IO.Directory]::Move($client,$interrupted)
+[IO.Directory]::SetLastWriteTimeUtc($interrupted,[DateTime]::UtcNow.AddSeconds(1))
+$runtime.GetMethod('RestoreInterruptedInstall').Invoke($null,[object[]]@([string]$client))
+if ((Get-FileHash -LiteralPath $dll).Hash -ne $expected) {throw 'Interrupted installation restored the wrong runtime.'}
+if ([IO.File]::ReadAllText($preferences) -ne 'keep saved profile state') {throw 'Repair changed profile preferences.'}
+'Verified same-version repair and recovery after an interrupted client swap.'
 foreach($name in '../Spotify.exe','Apps/../prefs','Users/credentials','locales/en-US.pak:stream','Apps/xpui.spa.','/Spotify.exe','wsock32.dll') {
     if ($runtime.GetMethod('Allowed').Invoke($null,[object[]]@([string]$name))) {throw "Unsafe package path accepted: $name"}
 }
@@ -57,7 +74,7 @@ try {
     try {$writer.Write('rejected')} finally {$writer.Dispose()}
 } finally {$bad.Dispose()}
 $blocked = $false
-try {$runtime.GetMethod('Install').Invoke($null,[object[]]@([string]$malicious,[string]$client))}
+try {$install.Invoke($null,[object[]]@([string]$malicious,[string]$client,$true))}
 catch {$blocked = $_.Exception.InnerException -is [IO.IOException]}
 if (!$blocked -or (Test-Path -LiteralPath (Join-Path $work 'escape.txt'))) {throw 'Unsafe package was extracted.'}
 $corrupted = Join-Path $work 'Checksum.zip'
@@ -69,7 +86,7 @@ try {
     }
 } finally {$bad.Dispose()}
 $blocked = $false
-try {$runtime.GetMethod('Install').Invoke($null,[object[]]@([string]$corrupted,[string]$client))}
+try {$install.Invoke($null,[object[]]@([string]$corrupted,[string]$client,$true))}
 catch {$blocked = $_.Exception.InnerException -is [IO.IOException]}
 if (!$blocked) {throw 'Corrupted application files were accepted.'}
 if (!(Test-Path -LiteralPath (Join-Path $client 'Spotify.exe'))) {throw 'Failed install changed the existing client.'}

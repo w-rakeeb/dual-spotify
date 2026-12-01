@@ -209,11 +209,22 @@ static class Engine
 
     public static void OpenSecond(bool minimized, Action<string> progress)
     {
+        RequireNoLegacySecond();
+        ManagedSecond.OpenWithProgress(minimized, progress);
+    }
+
+    public static void RepairSecond(Action<string> progress)
+    {
+        RequireNoLegacySecond();
+        ManagedSecond.Repair(progress);
+    }
+
+    static void RequireNoLegacySecond()
+    {
         var active = Snapshot()[1];
         var independent = ManagedSecond.Player();
         if (active.Any(id => id != independent))
             throw new IOException("Quit the old Second Spotify window before starting the independent profile.");
-        ManagedSecond.OpenWithProgress(minimized, progress);
     }
 
     public static void FocusWindow(IntPtr handle)
