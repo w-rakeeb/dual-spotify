@@ -59,18 +59,20 @@ static class SpotifyRuntime
             if (Directory.Exists(staging)) Directory.Delete(staging, true);
         }
     }
-    public static void Fetch(string destination, Action<string> progress)
+    public static string Fetch(string destination, Action<string> progress, string previousTag = null)
     {
         var staging = destination + ".download";
         if (File.Exists(staging))
             File.Delete(staging);
         try
         {
-            Download(staging, progress);
+            var tag = Download(staging, progress, previousTag);
+            if (tag == null) return null;
             if (progress != null) progress("Verifying Spotify…");
             VerifyPublisher(staging);
             if (File.Exists(destination)) File.Replace(staging, destination, null);
             else File.Move(staging, destination);
+            return tag;
         }
         finally
         {
@@ -78,43 +80,51 @@ static class SpotifyRuntime
         }
     }
 
-    static void Download(string destination, Action<string> progress)
+    static string Download(string destination, Action<string> progress, string previousTag)
     {
         ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
         var request = (HttpWebRequest)WebRequest.Create(DownloadUrl);
         request.AllowAutoRedirect = false;
         request.Timeout = request.ReadWriteTimeout = 30000;
         request.UserAgent = "DualSpotify";
+        if (!String.IsNullOrEmpty(previousTag))
+            request.Headers[HttpRequestHeader.IfNoneMatch] = previousTag;
         using (var deadline = new Timer(_ => request.Abort(), null, TimeSpan.FromMinutes(4), Timeout.InfiniteTimeSpan))
         try
         {
             using (var response = (HttpWebResponse)request.GetResponse())
-            using (var input = response.GetResponseStream())
-            using (var output = new FileStream(destination, FileMode.CreateNew))
             {
+                if (response.StatusCode == HttpStatusCode.NotModified) return null;
                 if (response.StatusCode != HttpStatusCode.OK || response.ContentLength > MaximumDownload)
                     throw new IOException("Spotify’s download server returned an unexpected response.");
-                var buffer = new byte[128 * 1024];
-                var timer = Stopwatch.StartNew();
-                int read;
-                while ((read = input.Read(buffer, 0, buffer.Length)) != 0)
+                using (var input = response.GetResponseStream())
+                using (var output = new FileStream(destination, FileMode.CreateNew))
                 {
-                    if (output.Length + read > MaximumDownload)
-                        throw new IOException("Spotify’s installer exceeded the download size limit.");
-                    output.Write(buffer, 0, read);
-                    if (progress != null && response.ContentLength > 0 && timer.ElapsedMilliseconds >= 300)
+                    var buffer = new byte[128 * 1024];
+                    var timer = Stopwatch.StartNew();
+                    int read;
+                    while ((read = input.Read(buffer, 0, buffer.Length)) != 0)
                     {
-                        progress("Downloading… " + Math.Min(100, output.Length * 100 / response.ContentLength) + "%");
-                        timer.Restart();
+                        if (output.Length + read > MaximumDownload)
+                            throw new IOException("Spotify’s installer exceeded the download size limit.");
+                        output.Write(buffer, 0, read);
+                        if (progress != null && response.ContentLength > 0 && timer.ElapsedMilliseconds >= 300)
+                        {
+                            progress("Downloading… " + Math.Min(100, output.Length * 100 / response.ContentLength) + "%");
+                            timer.Restart();
+                        }
                     }
+                    if (response.ContentLength >= 0 && response.ContentLength != output.Length)
+                        throw new IOException("Spotify’s installer download was incomplete. Try opening Second Spotify again.");
                 }
-                if (response.ContentLength >= 0 && response.ContentLength != output.Length)
-                    throw new IOException("Spotify’s installer download was incomplete. Try opening Second Spotify again.");
+                return response.Headers[HttpResponseHeader.ETag] ?? "";
             }
         }
         catch (WebException ex)
         {
-            if (ex.Response != null) ex.Response.Dispose();
+            using (var response = ex.Response as HttpWebResponse)
+                if (response != null && response.StatusCode == HttpStatusCode.NotModified)
+                    return null;
             throw new IOException(ex.Status == WebExceptionStatus.Timeout || ex.Status == WebExceptionStatus.RequestCanceled
                 ? "The Spotify download timed out. Check your connection and try opening Second Spotify again."
                 : "Could not download Spotify from its official server. Check your connection and try again.", ex);

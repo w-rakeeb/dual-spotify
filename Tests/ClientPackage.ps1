@@ -6,6 +6,26 @@ $work = Join-Path $project ('Verification\ClientPackage-' + [guid]::NewGuid().To
 $null = [IO.Directory]::CreateDirectory($work)
 $assembly = [Reflection.Assembly]::LoadFile([IO.Path]::Combine($project,'Dual Spotify.exe'))
 $runtime = $assembly.GetType('SpotifyClientPackage',$true)
+$profile = Join-Path $work 'Secondary profile'
+$updateDirectory = Join-Path $profile Update
+$null = [IO.Directory]::CreateDirectory($updateDirectory)
+$preferences = Join-Path $profile prefs
+[IO.File]::WriteAllText($preferences,'keep saved profile state')
+[IO.File]::WriteAllText((Join-Path $updateDirectory 'update.json'),'pending native update')
+$protect = $runtime.GetMethod('ProtectUpdateDirectory')
+$protect.Invoke($null,[object[]]@([string]$profile))
+$protect.Invoke($null,[object[]]@([string]$profile))
+$previousUpdates = @(Get-ChildItem -LiteralPath $profile -Directory -Filter 'Update.previous-*')
+if ($previousUpdates.Count -ne 1 -or !(Test-Path -LiteralPath (Join-Path $previousUpdates[0].FullName 'update.json'))) {
+    throw 'The pending update was not archived exactly once.'
+}
+$blocked = $false
+try { [IO.File]::WriteAllText((Join-Path $updateDirectory 'update.json'),'new pending updater') }
+catch [UnauthorizedAccessException] { $blocked = $true }
+if (!$blocked -or [IO.File]::ReadAllText($preferences) -ne 'keep saved profile state') {
+    throw 'Native updater writes were not blocked independently of profile data.'
+}
+'Verified pending native update migration and future write prevention for the selected Windows user.'
 $package = Join-Path $work 'SpotifyClient.zip'
 $client = Join-Path $work 'Client'
 $null = [IO.Directory]::CreateDirectory($client)

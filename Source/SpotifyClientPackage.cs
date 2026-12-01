@@ -6,6 +6,8 @@ using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Security.Cryptography;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Web.Script.Serialization;
 
 static class SpotifyClientPackage
@@ -60,6 +62,11 @@ static class SpotifyClientPackage
             }
         }
 
+        PrepareOfficial(destination, progress, null, null);
+    }
+
+    static string PrepareOfficial(string destination, Action<string> progress, Version current, string previousTag)
+    {
         var work = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "Dual Spotify Setup", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(work);
@@ -67,13 +74,72 @@ static class SpotifyClientPackage
         {
             var installer = Path.Combine(work, "SpotifyFullSetupX64.exe");
             if (progress != null) progress("Downloading Spotify…");
-            SpotifyRuntime.Fetch(installer, progress);
+            var tag = SpotifyRuntime.Fetch(installer, progress, previousTag);
+            if (tag == null) return previousTag;
             if (progress != null) progress("Preparing Spotify files…");
             var extracted = Path.Combine(work, "Client");
             SpotifyRuntime.Extract(installer, extracted);
-            Create(extracted, destination);
+            if (current == null || ClientVersion(extracted) > current)
+                Create(extracted, destination);
+            return tag;
         }
         finally { if (Directory.Exists(work)) Directory.Delete(work, true); }
+    }
+
+    public static void CheckForRefresh(string root)
+    {
+        var state = Path.Combine(root, "State", "client-version.txt");
+        var checkedFile = Path.Combine(root, "client-update-check.txt");
+        var tagFile = Path.Combine(root, "client-update-etag.txt");
+        try
+        {
+            using (var gate = new FileStream(Path.Combine(root, "client-update.lock"), FileMode.OpenOrCreate,
+                FileAccess.Write, FileShare.None))
+            {
+                Version current;
+                if (!File.Exists(state) || !Version.TryParse(File.ReadAllText(state), out current) ||
+                    DateTime.UtcNow - File.GetLastWriteTimeUtc(checkedFile) < TimeSpan.FromDays(7))
+                    return;
+                File.WriteAllText(checkedFile, "");
+                var tag = PrepareOfficial(Path.Combine(root, FileName), null, current,
+                    File.Exists(tagFile) ? File.ReadAllText(tagFile) : null);
+                File.WriteAllText(tagFile, tag);
+            }
+        }
+        catch (IOException ex) { Trace.WriteLine(ex.Message); }
+        catch (UnauthorizedAccessException ex) { Trace.WriteLine(ex.Message); }
+        catch (System.Security.Cryptography.CryptographicException ex) { Trace.WriteLine(ex.Message); }
+    }
+
+    public static Version ClientVersion(string client)
+    {
+        var version = FileVersionInfo.GetVersionInfo(Path.Combine(client, "Spotify.exe"));
+        return new Version(version.FileMajorPart, version.FileMinorPart, version.FileBuildPart, version.FilePrivatePart);
+    }
+
+    public static void ProtectUpdateDirectory(string spotifyData)
+    {
+        Directory.CreateDirectory(spotifyData);
+        var update = Path.Combine(spotifyData, "Update");
+        var sid = WindowsIdentity.GetCurrent().User;
+        const FileSystemRights blocked = FileSystemRights.WriteData | FileSystemRights.AppendData |
+            FileSystemRights.Delete | FileSystemRights.DeleteSubdirectoriesAndFiles;
+        if (Directory.Exists(update))
+        {
+            var directory = new DirectoryInfo(update);
+            if ((directory.Attributes & FileAttributes.ReparsePoint) != 0)
+                throw new IOException("The Spotify update folder points to another location.");
+            var rules = directory.GetAccessControl().GetAccessRules(true, false, typeof(SecurityIdentifier));
+            if (rules.Cast<FileSystemAccessRule>().Any(rule => sid.Equals(rule.IdentityReference) &&
+                rule.AccessControlType == AccessControlType.Deny && (rule.FileSystemRights & blocked) == blocked))
+                return;
+            Directory.Move(update, update + ".previous-" + Guid.NewGuid().ToString("N"));
+        }
+        else if (File.Exists(update))
+            File.Move(update, update + ".previous-" + Guid.NewGuid().ToString("N"));
+        var security = new DirectorySecurity();
+        security.AddAccessRule(new FileSystemAccessRule(sid, blocked, AccessControlType.Deny));
+        Directory.CreateDirectory(update, security);
     }
 
     public static void Create(string client, string destination)
@@ -121,7 +187,7 @@ static class SpotifyClientPackage
         finally { if (File.Exists(staging)) File.Delete(staging); }
     }
 
-    public static void Install(string package, string client)
+    public static string Install(string package, string client)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(client));
         var staging = client + "." + Guid.NewGuid().ToString("N");
@@ -172,6 +238,8 @@ static class SpotifyClientPackage
             }
             if (!Complete(staging)) throw new IOException("The Spotify client package is incomplete.");
             SpotifyRuntime.VerifyPublisher(Path.Combine(staging, "Spotify.exe"));
+            if (Complete(client) && ClientVersion(staging) <= ClientVersion(client))
+                return null;
             var previous = Directory.Exists(client) ? client + ".previous-" + Guid.NewGuid().ToString("N") : null;
             if (previous != null) Directory.Move(client, previous);
             try { Directory.Move(staging, client); }
@@ -180,6 +248,7 @@ static class SpotifyClientPackage
                 if (previous != null && !Directory.Exists(client)) Directory.Move(previous, client);
                 throw;
             }
+            return previous;
         }
         finally { if (Directory.Exists(staging)) Directory.Delete(staging, true); }
     }
