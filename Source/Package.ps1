@@ -1,5 +1,5 @@
 $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.IO.Compression.FileSystem
+Add-Type -AssemblyName System.IO.Compression,System.IO.Compression.FileSystem
 $project = Split-Path $PSScriptRoot -Parent
 $appFile = [IO.Path]::Combine($project, 'Dual Spotify.exe')
 $assembly = [Reflection.Assembly]::LoadFrom($appFile)

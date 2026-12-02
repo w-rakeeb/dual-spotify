@@ -313,27 +313,67 @@ static class ManagedSecond
         var package = Path.Combine(root, SpotifyClientPackage.FileName);
         if (progress != null) progress(repair ? "Repairing Second Spotify…" : "Opening Spotify…");
         var status = Request(account, action);
-        if (status == StartupFailed && !repair && File.Exists(package))
+        if (status == StartupFailed && !repair)
         {
             if (progress != null) progress("Repairing Second Spotify…");
             status = Request(account, repairAction);
         }
         if (status != 0)
         {
-            if (!repair && status == InstallerRequired)
-                SpotifyClientPackage.Prepare(package, Engine.Spotify, progress);
-            else
-                SpotifyClientPackage.PrepareRepair(package, progress);
+            var prepared = false;
+            if (!repair && status == InstallerRequired && Engine.DesktopAvailable)
+            {
+                try
+                {
+                    SpotifyClientPackage.Create(Path.GetDirectoryName(Engine.Spotify), package);
+                    prepared = true;
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+                catch (CryptographicException) { }
+            }
+            if (!prepared)
+            {
+                if (progress != null) progress("Downloading Spotify for the selected Windows profile…");
+                Request(account, "prepare", progress);
+            }
             if (progress != null) progress("Restoring Spotify files…");
             if (Request(account, repairAction) != 0)
                 throw new IOException("Second Spotify still could not open after repair. Use Settings → Save diagnostics to capture the error.");
         }
-        Task.Run(() => SpotifyClientPackage.CheckForRefresh(root));
+        Task.Run(() => {
+            try { SpotifyClientPackage.CheckForRefresh(root, () => Request(account, "refresh")); }
+            catch (Exception ex) { Trace.WriteLine(ex.Message); }
+        });
     }
 
     public static void Quit() { if (Configured) Request(ReadAccount(), "quit"); }
 
-    static int Request(Account account, string action)
+    static int Request(Account account, string action, Action<string> progress = null)
+    {
+        var id = Guid.NewGuid().ToString("N");
+        if (action != "prepare" && action != "refresh")
+            return RunRequest(account, action, id);
+
+        var root = PlayerRoot(account);
+        var installer = Path.Combine(root, id + ".installer.exe");
+        var tagFile = Path.Combine(root, "client-update-etag.txt");
+        var previousTag = action == "refresh" && File.Exists(tagFile) ? File.ReadAllText(tagFile) : null;
+        try
+        {
+            // Download in the calling Windows account. Only the extraction
+            // needs the alternate logon, so it can work with a different proxy.
+            var tag = SpotifyRuntime.Fetch(installer, progress, previousTag);
+            if (tag == null) return 0;
+            if (progress != null) progress("Preparing Spotify files…");
+            var status = RunRequest(account, action, id);
+            if (status == 0 && action == "refresh") File.WriteAllText(tagFile, tag);
+            return status;
+        }
+        finally { if (File.Exists(installer)) File.Delete(installer); }
+    }
+
+    static int RunRequest(Account account, string action, string id)
     {
         var root = PlayerRoot(account);
         var source = Path.Combine(Engine.Home, "Dual Spotify.exe");
@@ -355,8 +395,8 @@ static class ManagedSecond
             finally { if (File.Exists(staged)) File.Delete(staged); }
         }
         DesktopAccess.Grant(account.Sid);
-        var id = Guid.NewGuid().ToString("N");
         var readyPath = Path.Combine(root, "State", id + ".ready");
+        var preparing = action == "prepare" || action == "refresh";
         using (var secret = account.SteamHome == null ? DedicatedPassword(account) : SteamWindowsProfile.Password(account.SteamHome))
         {
             var launch = new ProcessStartInfo(copy, "--managed-player " + action + " " + id) {
@@ -374,9 +414,10 @@ static class ManagedSecond
                         if (File.Exists(readyPath))
                             return 0;
                         if (timeout.ElapsedMilliseconds >= 155000)
-                            throw new IOException("The selected Windows profile did not finish opening Spotify. Try opening it again.");
+                            throw new IOException(preparing ? "Preparing Spotify files timed out." :
+                                "The selected Windows profile did not finish opening Spotify. Try opening it again.");
                     }
-                    if (child.ExitCode == InstallerRequired || child.ExitCode == PackageInvalid || child.ExitCode == StartupFailed)
+                    if (!preparing && (child.ExitCode == InstallerRequired || child.ExitCode == PackageInvalid || child.ExitCode == StartupFailed))
                         return child.ExitCode;
                     if (child.ExitCode != 0)
                         throw new IOException(File.Exists(result) ? File.ReadAllText(result) : "The independent Spotify player could not be started.");
@@ -410,7 +451,8 @@ static class ManagedSecond
         var minimized = action == "minimized" || action == "repair-minimized";
         if (!ValidName(Path.GetFileName(root)) || !String.Equals(Path.GetDirectoryName(root), SharedRoot, StringComparison.OrdinalIgnoreCase) ||
             !Regex.IsMatch(id ?? "", "^[a-f0-9]{32}$") || File.ReadAllText(Path.Combine(root, "identity.txt")).Trim() != UserSid ||
-            !repair && !minimized && action != "open" && action != "quit" && action != "verify")
+            !repair && !minimized && action != "open" && action != "quit" && action != "verify" &&
+            action != "prepare" && action != "refresh")
             return 2;
         var state = Path.Combine(root, "State");
         try
@@ -420,6 +462,17 @@ static class ManagedSecond
             if (!Path.IsPathRooted(roaming) || !Path.IsPathRooted(local))
                 throw new IOException("Windows could not load AppData for the selected Spotify profile.");
             if (action == "verify") return 0;
+            // Spotify's installer refuses to extract when this account has the
+            // Store edition installed (exit 29). Prepare under Second's existing
+            // Windows account, where its standalone client and updates belong.
+            if (action == "prepare" || action == "refresh")
+            {
+                var destination = Path.Combine(state, SpotifyClientPackage.FileName);
+                var current = action == "refresh" ?
+                    Version.Parse(File.ReadAllText(Path.Combine(state, "client-version.txt"))) : null;
+                SpotifyClientPackage.ExtractPackage(Path.Combine(root, id + ".installer.exe"), destination, current);
+                return 0;
+            }
             var installed = Path.Combine(roaming, @"Spotify\Spotify.exe");
             var storage = Path.Combine(local, "Dual Spotify");
             Directory.CreateDirectory(storage);
@@ -463,7 +516,9 @@ static class ManagedSecond
     {
         ready = null;
         var extracted = Path.Combine(client, "Spotify.exe");
-        var package = Path.Combine(root, SpotifyClientPackage.FileName);
+        // The helper writes and consumes its own package under the same Windows identity.
+        var package = Path.Combine(state, SpotifyClientPackage.FileName);
+        if (!File.Exists(package)) package = Path.Combine(root, SpotifyClientPackage.FileName);
         var profileArguments = "--mu=" + UserSid + " --disable-desktop-launcher --disable-update-restarts";
         if (repair && !File.Exists(package)) return InstallerRequired;
         using (var current = FindPlayer(state, installed, extracted))
@@ -490,7 +545,7 @@ static class ManagedSecond
             File.Delete(Path.Combine(state, "player.txt"));
             return 0;
         }
-        SpotifyClientPackage.ProtectUpdateDirectory(Path.Combine(local, "Spotify"));
+        SpotifyClientPackage.ProtectProfileUpdateDirectories(local);
         SpotifyClientPackage.RestoreInterruptedInstall(client);
         var complete = SpotifyClientPackage.Complete(client);
         string previous = null;
@@ -501,7 +556,8 @@ static class ManagedSecond
         }
         else
         {
-            var revision = File.GetLastWriteTimeUtc(package).Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            var revision = Path.GetFileName(Path.GetDirectoryName(package)) + ":" +
+                File.GetLastWriteTimeUtc(package).Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture);
             if (repair || !complete || !File.Exists(applied) || File.ReadAllText(applied) != revision)
             {
                 try { previous = SpotifyClientPackage.Install(package, client, repair); }

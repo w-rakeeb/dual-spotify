@@ -43,59 +43,25 @@ static class SpotifyClientPackage
         catch (Win32Exception) { return false; }
     }
 
-    public static void Prepare(string destination, string installed, Action<string> progress)
-    {
-        if (!String.IsNullOrWhiteSpace(installed))
-        {
-            var client = Path.GetDirectoryName(installed);
-            if (Complete(client))
-            {
-                try
-                {
-                    if (progress != null) progress("Preparing Spotify files…");
-                    Create(client, destination);
-                    return;
-                }
-                catch (IOException) { }
-                catch (UnauthorizedAccessException) { }
-                catch (System.Security.Cryptography.CryptographicException) { }
-            }
-        }
-
-        PrepareOfficial(destination, progress, null, null);
-    }
-
-    public static void PrepareRepair(string destination, Action<string> progress)
-    {
-        PrepareOfficial(destination, progress, null, null);
-    }
-
-    static string PrepareOfficial(string destination, Action<string> progress, Version current, string previousTag)
+    internal static void ExtractPackage(string installer, string destination, Version current)
     {
         var work = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "Dual Spotify Setup", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(work);
         try
         {
-            var installer = Path.Combine(work, "SpotifyFullSetupX64.exe");
-            if (progress != null) progress("Downloading Spotify…");
-            var tag = SpotifyRuntime.Fetch(installer, progress, previousTag);
-            if (tag == null) return previousTag;
-            if (progress != null) progress("Preparing Spotify files…");
             var extracted = Path.Combine(work, "Client");
             SpotifyRuntime.Extract(installer, extracted);
             if (current == null || ClientVersion(extracted) > current)
                 Create(extracted, destination);
-            return tag;
         }
         finally { if (Directory.Exists(work)) Directory.Delete(work, true); }
     }
 
-    public static void CheckForRefresh(string root)
+    public static void CheckForRefresh(string root, Action prepare)
     {
         var state = Path.Combine(root, "State", "client-version.txt");
         var checkedFile = Path.Combine(root, "client-update-check.txt");
-        var tagFile = Path.Combine(root, "client-update-etag.txt");
         var attemptFile = Path.Combine(root, "client-update-attempt.txt");
         try
         {
@@ -108,9 +74,7 @@ static class SpotifyClientPackage
                     DateTime.UtcNow - File.GetLastWriteTimeUtc(attemptFile) < TimeSpan.FromHours(1))
                     return;
                 File.WriteAllText(attemptFile, "");
-                var tag = PrepareOfficial(Path.Combine(root, FileName), null, current,
-                    File.Exists(tagFile) ? File.ReadAllText(tagFile) : null);
-                File.WriteAllText(tagFile, tag);
+                prepare();
                 File.WriteAllText(checkedFile, "");
             }
         }
@@ -123,6 +87,15 @@ static class SpotifyClientPackage
     {
         var version = FileVersionInfo.GetVersionInfo(Path.Combine(client, "Spotify.exe"));
         return new Version(version.FileMajorPart, version.FileMinorPart, version.FileBuildPart, version.FilePrivatePart);
+    }
+
+    public static void ProtectProfileUpdateDirectories(string local)
+    {
+        // --mu=<SID> gives the native client a separate update directory as well
+        // as separate settings. Guard that directory before starting Spotify.
+        var sid = WindowsIdentity.GetCurrent().User.Value;
+        ProtectUpdateDirectory(Path.Combine(local, "Spotify-" + sid));
+        ProtectUpdateDirectory(Path.Combine(local, "Spotify"));
     }
 
     public static void ProtectUpdateDirectory(string spotifyData)

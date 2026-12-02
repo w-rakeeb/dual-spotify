@@ -89,7 +89,9 @@ static class SpotifyRuntime
         request.UserAgent = "DualSpotify";
         if (!String.IsNullOrEmpty(previousTag))
             request.Headers[HttpRequestHeader.IfNoneMatch] = previousTag;
-        using (var deadline = new Timer(_ => request.Abort(), null, TimeSpan.FromMinutes(4), Timeout.InfiniteTimeSpan))
+        // A full Spotify installer is large. Keep the per-read timeout, while
+        // allowing slow connections time to finish an otherwise healthy transfer.
+        using (var deadline = new Timer(_ => request.Abort(), null, TimeSpan.FromMinutes(30), Timeout.InfiniteTimeSpan))
         try
         {
             using (var response = (HttpWebResponse)request.GetResponse())

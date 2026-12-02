@@ -26,6 +26,33 @@ if (!$blocked -or [IO.File]::ReadAllText($preferences) -ne 'keep saved profile s
     throw 'Native updater writes were not blocked independently of profile data.'
 }
 'Verified pending native update migration and future write prevention for the selected Windows user.'
+# The --mu=<SID> client stores pending installers outside the plain Spotify folder.
+$local = Join-Path $work 'Local AppData'
+$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$mu = Join-Path $local ('Spotify-' + $sid)
+$other = Join-Path $local 'Spotify-unrelated-profile'
+foreach ($folder in @($mu, (Join-Path $local 'Spotify'), $other)) {
+    $null = [IO.Directory]::CreateDirectory((Join-Path $folder 'Update'))
+    [IO.File]::WriteAllText((Join-Path $folder 'Update\update.json'),'pending installer')
+    [IO.File]::WriteAllText((Join-Path $folder 'prefs'),'preserve settings')
+}
+$guard = $runtime.GetMethod('ProtectProfileUpdateDirectories')
+$guard.Invoke($null,[object[]]@([string]$local))
+$guard.Invoke($null,[object[]]@([string]$local))
+foreach ($folder in @($mu, (Join-Path $local 'Spotify'))) {
+    $archives = @(Get-ChildItem -LiteralPath $folder -Directory -Filter 'Update.previous-*')
+    if ($archives.Count -ne 1 -or !(Test-Path (Join-Path $archives[0].FullName 'update.json'))) {
+        throw 'The selected profile updater was not archived exactly once.'
+    }
+    $blocked = $false
+    try { [IO.File]::WriteAllText((Join-Path $folder 'Update\update.json'),'new installer') }
+    catch [UnauthorizedAccessException] { $blocked = $true }
+    if (!$blocked -or [IO.File]::ReadAllText((Join-Path $folder 'prefs')) -ne 'preserve settings') {
+        throw 'The profile guard failed to block updates while preserving settings.'
+    }
+}
+[IO.File]::WriteAllText((Join-Path $other 'Update\update.json'),'unrelated updater still writable')
+'Verified multi-user and legacy updater protection, idempotence, and unrelated-profile isolation.'
 $package = Join-Path $work 'SpotifyClient.zip'
 $client = Join-Path $work 'Client'
 $null = [IO.Directory]::CreateDirectory($client)
